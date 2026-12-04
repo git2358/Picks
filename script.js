@@ -929,36 +929,10 @@ isExactTitleMatch(entity)&&
 entity.sitelinks?.enwiki
 );
 
-// First pass: prefer a known release year that exactly matches the requested year.
+// Only use a Wikidata film record when its title and release year match the requested movie.
 for(const entity of exactTitleEntities){
 const entityYear=getYearFromClaims(entity.claims);
-if(year&&entityYear!==year)continue;
-const result=buildResult(entity,entityYear);
-if(!result)continue;
-wikidataCache.set(cacheKey,result);
-return result;
-}
-
-// Second pass: when no exact-year match exists, choose the closest known release year.
-// This avoids picking an arbitrary film when a title has several versions, such as Hercules.
-if(year){
-const nearestYearEntities=exactTitleEntities
-.map(entity=>({entity,entityYear:getYearFromClaims(entity.claims)}))
-.filter(item=>item.entityYear)
-.sort((a,b)=>Math.abs(Number(a.entityYear)-Number(year))-Math.abs(Number(b.entityYear)-Number(year))||
-scoreWikidataEntity(b.entity,title,year)-scoreWikidataEntity(a.entity,title,year));
-for(const item of nearestYearEntities){
-const result=buildResult(item.entity,item.entityYear);
-if(!result)continue;
-wikidataCache.set(cacheKey,result);
-return result;
-}
-}
-
-// Last fallback: exact title/alias with no known year, or a title mismatch only if there is no exact-title entity.
-for(const entity of exactTitleEntities){
-const entityYear=getYearFromClaims(entity.claims);
-if(entityYear)continue;
+if(year?entityYear!==year:Boolean(entityYear))continue;
 const result=buildResult(entity,entityYear);
 if(!result)continue;
 wikidataCache.set(cacheKey,result);
@@ -1046,8 +1020,7 @@ const queries=[
 `"${title}" film`,
 `"${title}"`
 ];
-let exactTitleYearFallback=null;
-const nearestYearFallbacks=new Map();
+
 
 for(const query of queries){
 try{
@@ -1065,26 +1038,19 @@ const summary=await getWikipediaSummary(result.title);
 if(!summary)continue;
 
 const summaryTitle=summary.title||result.title;
-const baseSummaryTitle=summaryTitle.replace(/\s*\((?:19|20)\d{2}(?:\s+[^)]*)?\)\s*$/,'').trim();
-const similarity=Math.max(titleSimilarity(title,summaryTitle),titleSimilarity(title,baseSummaryTitle));
+const baseSummaryTitle=summaryTitle
+.replace(/\s*\((?:(?:19|20)\d{2}\s+)?film\)\s*$/i,'')
+.replace(/\s*\((?:19|20)\d{2}(?:\s+[^)]*)?\)\s*$/,'')
+.trim();
+const exactTitleMatch=normaliseTitle(baseSummaryTitle)===normaliseTitle(title);
 const summaryText=(summary.extract||'').toLowerCase();
 
-if(similarity<0.85)continue;
+if(!exactTitleMatch)continue;
 if(!summaryText.includes('film')&&!summaryText.includes('movie'))continue;
 
-const foundYears=summary.extract.match(/\b(19|20)\d{2}\b/g)||[];
-
 const articleYear=String(summaryTitle).match(/\b(19|20)\d{2}\b/)?.[0]||'';
-if(year&&!foundYears.includes(year)&&articleYear!==year){
-if(normaliseTitle(baseSummaryTitle)===normaliseTitle(title)){
-if(!exactTitleYearFallback)exactTitleYearFallback=summary;
-}else if(articleYear){
-const distance=Math.abs(Number(articleYear)-Number(year));
-const existing=nearestYearFallbacks.get(summaryTitle);
-if(!existing||distance<existing.distance)nearestYearFallbacks.set(summaryTitle,{summary,distance,articleYear});
-}
-continue;
-}
+const foundYears=summary.extract.match(/\b(19|20)\d{2}\b/g)||[];
+if(year&&(articleYear?articleYear!==year:!foundYears.includes(year)))continue;
 
 return summary;
 }
@@ -1093,10 +1059,7 @@ console.error('Wikipedia search error:',error);
 }
 }
 
-if(nearestYearFallbacks.size){
-return [...nearestYearFallbacks.values()].sort((a,b)=>a.distance-b.distance)[0].summary;
-}
-return exactTitleYearFallback;
+return null;
 }
 
 
@@ -1115,11 +1078,12 @@ const searchPath='/search/movie?query='+encodeURIComponent(title)+'&include_adul
 const search=await tmdbRequest(searchPath,apiKey);
 const results=(search.results||[]).map(result=>{
 const resultYear=String(result.release_date||'').slice(0,4);
-const similarity=titleSimilarity(title,result.title||result.original_title||'');
-const yearMatch=!year||!resultYear||resultYear===year;
-const score=similarity*100+(resultYear===year?45:0)+(result.original_language==='en'?2:0);
-return {...result,resultYear,similarity,yearMatch,score};
-}).filter(result=>result.similarity>=0.72&&result.yearMatch).sort((a,b)=>b.score-a.score);
+const matchedTitle=result.title||result.original_title||'';
+const exactTitleMatch=normaliseTitle(matchedTitle)===normaliseTitle(title);
+const yearMatch=Boolean(year&&resultYear===year);
+const score=(exactTitleMatch?100:0)+(result.original_language==='en'?2:0);
+return {...result,resultYear,exactTitleMatch,yearMatch,score};
+}).filter(result=>result.exactTitleMatch&&result.yearMatch).sort((a,b)=>b.score-a.score);
 if(!results.length)return null;
 const match=results[0];
 const [details,images,releaseDates,externalIds]=await Promise.all([
@@ -1128,6 +1092,9 @@ tmdbRequest('/movie/'+match.id+'/images?include_image_language=en,null',apiKey).
 tmdbRequest('/movie/'+match.id+'/release_dates',apiKey).catch(()=>({results:[]})),
 tmdbRequest('/movie/'+match.id+'/external_ids',apiKey).catch(()=>({imdb_id:null}))
 ]);
+const detailTitle=details.title||details.original_title||'';
+const detailYear=String(details.release_date||'').slice(0,4);
+if(normaliseTitle(detailTitle)!==normaliseTitle(title)||detailYear!==year)return null;
 const releaseCountries=releaseDates.results||[];
 const getCertifications=countryCode=>(releaseCountries.find(country=>country.iso_3166_1===countryCode)?.release_dates||[])
 .map(release=>String(release.certification||'').trim()).filter(Boolean);
@@ -1621,7 +1588,7 @@ if(!/poster|theatrical|affiche|one.sheet/i.test(filename))return;
 const titleScore=titleSimilarity(title,filename);
 const hasYear=Boolean(year&&filename.includes(year));
 const score=titleScore*100+(hasYear?25:0);
-if(titleScore<0.45)return;
+if(titleScore<0.85||!hasYear)return;
 const imageUrl=info.thumburl||info.url;
 if(!imageUrl)return;
 const existing=candidates.get(imageUrl);
@@ -1650,9 +1617,7 @@ img.src=url;
 });
 const isValidUrl=url=>Boolean(url&&url!==fallbackPoster);
 const tmdbCandidates=[...(movie.tmdbPosters||[]),...(movie.tmdbPosters?.length?[]:[movie.tmdbPoster])].filter(isValidUrl);
-const wikiCandidates=(movie.tmdbSource
-?movie.wikiPosterCandidates||[]
-:[movie.poster,movie.original,movie.wikidataPoster]).filter(isValidUrl);
+const wikiCandidates=[...(movie.wikiPosterCandidates||[]),movie.poster,movie.original,movie.wikidataPoster].filter(isValidUrl);
 const tested=new Map();
 const testImage=async url=>{
 if(!tested.has(url))tested.set(url,await loadImage(url));
@@ -1665,10 +1630,22 @@ if(image&&image.width>0&&image.height>0&&(!portraitOnly||image.height>image.widt
 }
 return null;
 };
+const applyPoster=selected=>{
+if(!selected)return false;
+movie.poster=selected.url;
+movie.original=null;
+return true;
+};
 
-// Prefer portrait artwork from Wikipedia/Wikidata/Commons before considering TMDB.
-let selected=await findImage(wikiCandidates,true);
-if(!selected){
+// TMDB is the primary poster source when a verified TMDB movie match exists.
+let selected=await findImage(tmdbCandidates,true);
+if(applyPoster(selected))return;
+
+// Use verified Wikipedia/Wikidata artwork only when TMDB has no usable portrait.
+selected=await findImage(wikiCandidates,true);
+if(applyPoster(selected))return;
+
+// Commons is a last resort and must contain both a close title match and the release year.
 const commonsTimeout=Symbol('commons-timeout');
 const commons=await Promise.race([
 findCommonsPosters(movie.title||'',movie.year||''),
@@ -1677,19 +1654,17 @@ new Promise(resolve=>setTimeout(()=>resolve(commonsTimeout),1800))
 if(commons!==commonsTimeout){
 movie.commonsPosterCandidates=commons.map(candidate=>candidate.url);
 selected=await findImage(movie.commonsPosterCandidates,true);
+if(applyPoster(selected))return;
 }
-}
-if(selected){movie.poster=selected.url;movie.original=null;return;}
 
-// TMDB portrait artwork is only a backup when no Wiki portrait is available.
-selected=await findImage(tmdbCandidates,true);
-if(selected){movie.poster=selected.url;movie.original=null;return;}
-
-// No portrait poster found: try any Wiki image (wide or square) before TMDB.
-selected=await findImage([...wikiCandidates,...(movie.commonsPosterCandidates||[])],false);
-if(selected){movie.poster=selected.url;movie.original=null;return;}
+// Prefer any remaining TMDB artwork before accepting non-portrait Wiki/Commons images.
 selected=await findImage(tmdbCandidates,false);
-if(selected){movie.poster=selected.url;movie.original=null;return;}
+if(applyPoster(selected))return;
+selected=await findImage(wikiCandidates,false);
+if(applyPoster(selected))return;
+selected=await findImage(movie.commonsPosterCandidates||[],false);
+if(applyPoster(selected))return;
+
 movie.poster=fallbackPoster;
 movie.original=null;
 }
