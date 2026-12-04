@@ -1204,6 +1204,16 @@ wikiPosterCandidates:[]
 }
 const tagline=tmdbMovie.tmdbTagline||'';
 const overview=tmdbMovie.tmdbOverview||'';
+const wikiDetails=wikiMovie.details||{};
+const tmdbDetails=tmdbMovie.details||{};
+const mergedDetails={...tmdbDetails,...wikiDetails};
+Object.keys(tmdbDetails).forEach(key=>{
+const value=wikiDetails[key];
+const hasWikiValue=Array.isArray(value)
+?value.length>0
+:value!==undefined&&value!==null&&String(value).trim()!=='';
+if(!hasWikiValue)mergedDetails[key]=tmdbDetails[key];
+});
 return{
 ...tmdbMovie,
 title:wikiMovie.title||tmdbMovie.title,
@@ -1211,7 +1221,7 @@ year:wikiMovie.year||tmdbMovie.year,
 synopsis:wikiMovie.synopsis||overview||'Synopsis currently unavailable.',
 blurb:[tagline,overview].filter(Boolean).join('\n\n'),
 plotSummary:wikiMovie.plotSummary||'',
-details:wikiMovie.details||tmdbMovie.details||{},
+details:mergedDetails,
 classification:preferredClassification,
 wikiPosterCandidates:[wikiMovie.poster,wikiMovie.original,wikiMovie.wikidataPoster].filter(url=>url&&url!==fallbackPoster),
 tmdbSource:true
